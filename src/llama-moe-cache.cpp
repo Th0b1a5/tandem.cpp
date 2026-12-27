@@ -4838,7 +4838,9 @@ struct llama_moe_cache::impl {
     // the layer's experts can be computed by the CPU (set_hybrid_layer's conditions apart from the graph's)
     bool hybrid_layer_ok(int32_t il) const {
         const layer & l = layers[il];
-        return hybrid && l.cpu_out != nullptr && l.down != nullptr && (l.gate_up || (l.up && l.gate)) && cpu_can(l, l.act);
+        return hybrid && l.cpu_out != nullptr && l.down != nullptr &&
+               (l.gate_up || (l.up && l.gate) || (l.act == llama_moe_cache::ACT_RELU_SQR && l.up != nullptr)) &&
+               cpu_can(l, l.act);
     }
 
     // the CPU path can compute the layer with this activation: biases and the gpt-oss activation only in the kernel
@@ -7926,7 +7928,7 @@ struct llama_moe_cache::impl {
             return cg;
         }
         ggml_init_params params = {
-            /*.mem_size   =*/ 16*ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false),
+            /*.mem_size   =*/ 20*ggml_tensor_overhead() + ggml_graph_overhead_custom(20, false),
             /*.mem_buffer =*/ nullptr,
             /*.no_alloc   =*/ true,
         };
@@ -7945,10 +7947,17 @@ struct llama_moe_cache::impl {
             up   = ggml_view_3d(c, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], n_ff*gu->nb[0]);
         } else {
             up   = cg.mm_up   = ggml_mul_mat_id(c, l.up,   cg.x, cg.sel);
-            gate = cg.mm_gate = ggml_mul_mat_id(c, l.gate, cg.x, cg.sel);
+            gate = l.gate ? (cg.mm_gate = ggml_mul_mat_id(c, l.gate, cg.x, cg.sel)) : nullptr;
         }
-        ggml_tensor * act = l.act == llama_moe_cache::ACT_SWIGLU_CLAMP ?
-            ggml_swiglu_clamp(c, gate, up, l.limit) : ggml_swiglu_split(c, gate, up);
+        ggml_tensor * act = nullptr;
+        if (l.act == llama_moe_cache::ACT_RELU_SQR) {
+            // non-gated: clamp(relu(up), 0..limit) then squared
+            ggml_tensor * r = l.limit > 0.0f ? ggml_clamp(c, ggml_relu(c, up), 0.0f, l.limit) : ggml_relu(c, up);
+            act = ggml_sqr(c, r);
+        } else {
+            act = l.act == llama_moe_cache::ACT_SWIGLU_CLAMP ?
+                ggml_swiglu_clamp(c, gate, up, l.limit) : ggml_swiglu_split(c, gate, up);
+        }
         cg.y = cg.mm_down = ggml_mul_mat_id(c, l.down, act, cg.sel); // [n_embd, 1, n_pairs]
 
         cg.gf = ggml_new_graph_custom(c, 16, false);
@@ -7995,7 +8004,7 @@ struct llama_moe_cache::impl {
         }
         const int64_t tp0 = ggml_time_us();
 
-        const ggml_tensor * wg = l.gate_up ? l.gate_up : l.gate;
+        const ggml_tensor * wg = l.gate_up ? l.gate_up : (l.gate ? l.gate : l.up);
         const ggml_tensor * wu = l.gate_up ? l.gate_up : l.up;
         const ggml_tensor * wd = l.down;
         const int64_t n_ff    = l.down->ne[0];
@@ -8080,6 +8089,7 @@ struct llama_moe_cache::impl {
         const int64_t nb_e  = (n_embd + rb - 1)/rb;
         const bool clamp = l.act == llama_moe_cache::ACT_SWIGLU_CLAMP;
         const bool oai   = l.act == llama_moe_cache::ACT_SWIGLU_OAI;
+        const bool relu_sqr = l.act == llama_moe_cache::ACT_RELU_SQR;
         const float limit = l.limit;
         // expert biases: gate and up here; down only for a prefill job (its pairs' router weights are zeroed on the device),
         // in decode the device adds w*b_down for the CPU's pairs itself (they read the zero slot, then the bias is added)
@@ -8174,6 +8184,12 @@ struct llama_moe_cache::impl {
                                 gv = std::min(gv, limit);
                                 uv = std::clamp(uv, -limit, limit);
                                 a[r] = gv/(1.0f + expf(1.702f*(-gv)))*(uv + 1.0f);
+                                continue;
+                            }
+                            if (relu_sqr) {
+                                // non-gated ReLU^2: clamp(relu(u), 0..limit) squared; `gv` is unused
+                                uv = uv > 0.0f ? (limit > 0.0f ? std::min(uv, limit) : uv) : 0.0f;
+                                a[r] = uv*uv;
                                 continue;
                             }
                             if (clamp) {

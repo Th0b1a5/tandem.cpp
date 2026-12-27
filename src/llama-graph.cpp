@@ -2877,8 +2877,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // a split layer (FP4 hot set): each pass has the CPU share of its own cache layer (split->il_cache: the cold experts, or the
     // hot ones), with the pass's masked router weights; no prefill share, lookahead or late pass
     const int32_t il_c = split ? split->il_cache : il;
-    const bool hyb_shape = moe_cache && il >= 0 && !weight_before_ffn && (type_op == LLM_FFN_SILU || oai) &&
-            (gate_exps || gate_up_exps) && (oai || (!up_exps_b && !gate_exps_b && !down_exps_b && !gate_up_exps_b)) &&
+    // non-gated ReLU^2 experts (nemochonk / Mistral 5 Nano): up projection only, no gate
+    const bool relu_sqr = type_op == LLM_FFN_RELU_SQR && up_exps && !gate_exps && !gate_up_exps;
+    const bool hyb_shape = moe_cache && il >= 0 && !weight_before_ffn &&
+            (type_op == LLM_FFN_SILU || oai || relu_sqr) &&
+            (gate_exps || gate_up_exps || relu_sqr) &&
+            (oai || (!up_exps_b && !gate_exps_b && !down_exps_b && !gate_up_exps_b)) &&
             !exps_scaled;
     if (moe_cache && il >= 0 && !hyb_shape && moe_cache->hybrid_configured()) {
         static bool warned = false;
@@ -2902,6 +2906,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         } else if (oai) {
             hyb_act   = llama_moe_cache::ACT_SWIGLU_OAI;
             hyb_limit = 7.0f; // as the LLM_FFN_SWIGLU_OAI_MOE case below
+        } else if (relu_sqr) {
+            hyb_act   = llama_moe_cache::ACT_RELU_SQR;
+            hyb_limit = hparams.relu_clamp > 0.0f ? hparams.relu_clamp : 0.0f;
         } else if (limit <= 1e-6f || !gate_exps) {
             hyb_act = llama_moe_cache::ACT_SWIGLU;
         } else if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4) {

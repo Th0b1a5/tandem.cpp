@@ -146,7 +146,7 @@ public:
     // hybrid mode (LLAMA_MOE_CPU=<share of the misses uploaded, 0..1>): the CPU computes the other missed experts while the GPU
     // computes the cached ones, and the GPU adds the CPU's output (cpu_out) to the MoE output
     // ACT_SWIGLU_OAI: gpt-oss, min(g, limit) * sigmoid(1.702 min(g, limit)) * (clamp(u, -limit, limit) + 1)
-    enum act_type { ACT_NONE = -1, ACT_SWIGLU = 0, ACT_SWIGLU_CLAMP = 1, ACT_SWIGLU_OAI = 2 };
+    enum act_type { ACT_NONE = -1, ACT_SWIGLU = 0, ACT_SWIGLU_CLAMP = 1, ACT_SWIGLU_OAI = 2, ACT_RELU_SQR = 3 };
 
     // hybrid mode is configured (LLAMA_MOE_CPU is set)
     bool hybrid_configured() const;
