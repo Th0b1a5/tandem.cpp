@@ -249,9 +249,37 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
 
+    // [auspex] tap convention switch: mean-over-streams (default) or the normed read value
+    int tap_mode = 0; // 0 = mean over streams, 1 = normed read, 2 = raw (pre-norm) read
+    if (const char * tm = getenv("AUSPEX_TAP_MODE")) {
+        tap_mode = (std::string(tm) == "read") ? 1 : ((std::string(tm) == "rawread") ? 2 : 0);
+    }
+    // [auspex] eagle3 taps: mean over the hyper-connection streams == the layer's hidden state
+    auto hc_mean = [&](ggml_tensor * s) -> ggml_tensor * {
+        const int64_t ns = s->ne[0];
+        ggml_tensor * acc = ggml_view_2d(ctx0, s, 1, s->ne[1], s->nb[1], 0);
+        for (int64_t k = 1; k < ns; ++k) {
+            acc = ggml_add(ctx0, acc, ggml_view_2d(ctx0, s, 1, s->ne[1], s->nb[1], k*s->nb[0]));
+        }
+        acc = ggml_scale(ctx0, acc, 1.0f/ns);
+        return ggml_reshape_2d(ctx0, acc, n_embd, n_tokens);
+    };
+
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
+        const bool want_tap = ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]);
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
+        if (want_tap) {
+            ggml_tensor * tap_t = hc_mean(streams);
+            if (tap_mode == 1) {
+                tap_t = cur;
+            } else if (tap_mode == 2) {
+                tap_t = ggml_reshape_2d(ctx0, build_lora_mm(l.hc_attn_read, streams), n_embd, n_tokens);
+            }
+            res->t_layer_inp[il] = tap_t;
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
@@ -277,7 +305,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         }
         cb(streams, "l_out", il);
     }
-    return read(model.hc_head_read, model.output_norm, -1);
+    auto * head_out = read(model.hc_head_read, model.output_norm, -1);
+    if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
+        res->t_layer_inp[n_layer] = (tap_mode == 0)
+            ? head_out
+            : ggml_reshape_2d(ctx0, build_lora_mm(model.hc_head_read, streams), n_embd, n_tokens);
+        cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
+        ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
+    }
+    return head_out;
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid * inp) {
